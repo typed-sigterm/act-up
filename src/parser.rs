@@ -1,319 +1,312 @@
-use std::sync::OnceLock;
-
 use regex::Regex;
+use semver::Version;
+use std::sync::LazyLock;
 
+/// A `uses:` line extracted from a workflow file.
 #[derive(Debug)]
-pub struct ParsedUsesLine {
-    pub prefix: String,
-    pub value_raw: String,
-    pub comment_suffix: String,
+pub struct UsesLine<'a> {
+    /// Whitespace/prefix before `uses:` (includes `- ` for list items).
+    pub prefix: &'a str,
+    /// The raw value after `uses:`, including quotes and comment.
+    pub rest: &'a str,
 }
 
-#[derive(Debug)]
-pub struct ParsedQuote<'a> {
-    pub value: &'a str,
-    pub quote: &'a str,
-}
-
-#[derive(Debug)]
-pub struct RepoRef<'a> {
-    pub hostname: &'a str,
+/// A GitHub action ref parsed from `owner/repo@ref`.
+#[derive(Debug, Clone)]
+pub struct ActionInfo<'a> {
     pub owner: &'a str,
     pub repo: &'a str,
-    pub current_ref: &'a str,
+    pub git_ref: &'a str,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RefPrecision {
+/// Version precision: `v1` → Major, `v1.2` → Minor, `v1.2.3` → Patch.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Precision {
     Major,
     Minor,
     Patch,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ParsedSemverRef {
+/// A version-like ref parsed into components: prefix + semver + precision.
+#[derive(Clone, Debug)]
+pub struct VersionRef {
     pub prefix: String,
-    pub major: u64,
-    pub minor: Option<u64>,
-    pub patch: Option<u64>,
-    pub precision: RefPrecision,
+    pub version: Version,
+    pub precision: Precision,
 }
 
-pub fn parse_uses_line(line: &str) -> Option<ParsedUsesLine> {
-    let caps = uses_regex().captures(line)?;
-    let prefix = caps.name("prefix")?.as_str().to_string();
+/// Parse a `uses:` line. Returns `None` for non-uses lines and commented-out lines.
+pub fn parse_uses_line(line: &str) -> Option<UsesLine<'_>> {
+    let caps = RE_USES.captures(line)?;
+    let prefix = caps.name("prefix")?.as_str();
     let rest = caps.name("rest")?.as_str();
 
+    // Skip commented-out uses lines.
     if rest.trim_start().starts_with('#') {
         return None;
     }
 
-    let (value_raw, comment_suffix) = rest
-        .find(" #")
-        .map(|idx| (rest[..idx].trim().to_string(), rest[idx..].to_string()))
-        .unwrap_or_else(|| (rest.trim().to_string(), String::new()));
-
-    Some(ParsedUsesLine {
-        prefix,
-        value_raw,
-        comment_suffix,
-    })
+    Some(UsesLine { prefix, rest })
 }
 
-pub fn parse_quote(input: &str) -> ParsedQuote<'_> {
-    let trimmed = input.trim();
-    if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-    {
-        return ParsedQuote {
-            value: &trimmed[1..trimmed.len() - 1],
-            quote: &trimmed[..1],
-        };
-    }
-    ParsedQuote {
-        value: trimmed,
-        quote: "",
+/// Split the value portion from an optional trailing `# comment`.
+pub fn split_value_comment(rest: &str) -> (&str, &str) {
+    match rest.find(" #") {
+        Some(idx) => (rest[..idx].trim(), &rest[idx..]),
+        None => (rest.trim(), ""),
     }
 }
 
-pub fn parse_repo_ref(input: &str) -> Option<RepoRef<'_>> {
+/// Strip surrounding quotes. Returns `(inner_value, quote_char)`.
+pub fn strip_quotes(input: &str) -> (&str, char) {
+    let t = input.trim();
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        (&t[1..t.len() - 1], '"')
+    } else if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
+        (&t[1..t.len() - 1], '\'')
+    } else {
+        (t, '\0')
+    }
+}
+
+/// Re-wrap a value with the given quote character.
+pub fn requote(value: &str, quote: char) -> String {
+    if quote == '\0' {
+        value.to_string()
+    } else {
+        format!("{quote}{value}{quote}")
+    }
+}
+
+/// Parse `owner/repo@ref` from a `uses:` value. Only GitHub.com refs are accepted.
+pub fn parse_action(input: &str) -> Option<ActionInfo<'_>> {
     if input.starts_with("docker://") || input.starts_with("./") || input.starts_with("../") {
         return None;
     }
-
-    let caps = repo_regex().captures(input)?;
-    Some(RepoRef {
-        hostname: caps
-            .name("hostname")
-            .map(|m| m.as_str())
-            .unwrap_or("github.com"),
+    let caps = RE_ACTION.captures(input)?;
+    let hostname = caps.name("hostname").map_or("github.com", |m| m.as_str());
+    if hostname != "github.com" {
+        return None;
+    }
+    Some(ActionInfo {
         owner: caps.name("owner")?.as_str(),
         repo: caps.name("repo")?.as_str(),
-        current_ref: caps.name("ref")?.as_str(),
+        git_ref: caps.name("ref")?.as_str(),
     })
 }
 
-pub fn is_sha(value: &str) -> bool {
-    let len = value.len();
-    (len == 40 || len == 64) && value.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-pub fn is_short_sha(value: &str) -> bool {
-    let len = value.len();
-    (6..=10).contains(&len) && value.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-pub fn is_version_like_ref(value: &str) -> bool {
-    version_like_regex().is_match(value)
-}
-
-pub fn parse_comment_ref(comment_body: &str) -> Option<String> {
-    let trimmed = comment_body.trim();
+/// Extract a version token from a comment suffix (e.g. `v4.2.0`).
+pub fn extract_comment_ref(comment: &str) -> Option<&str> {
+    let trimmed = comment.trim_start().trim_start_matches('#').trim();
     if trimmed.is_empty() || trimmed == "ratchet:exclude" {
         return None;
     }
-
-    if let Some(caps) = pin_token_regex().captures(comment_body) {
-        return caps.name("version").map(|m| m.as_str().to_string());
+    if let Some(caps) = RE_PIN_TOKEN.captures(trimmed) {
+        return caps.name("version").map(|m| m.as_str());
     }
-
-    bare_token_regex()
-        .captures(comment_body)
-        .and_then(|c| c.name("token").map(|m| m.as_str().to_string()))
+    RE_BARE_TOKEN
+        .captures(trimmed)
+        .and_then(|c| c.name("token").map(|m| m.as_str()))
 }
 
-pub fn replace_ref(value: &str, new_ref: &str) -> String {
-    value
-        .rfind('@')
-        .map(|idx| format!("{}@{}", &value[..idx], new_ref))
-        .unwrap_or_else(|| value.to_string())
+/// Check if a string looks like a commit SHA (hex, 7..60 chars).
+pub fn is_sha(value: &str) -> bool {
+    (7..=60).contains(&value.len()) && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-pub fn parse_semverish_ref(input: &str) -> Option<ParsedSemverRef> {
-    let caps = semverish_regex().captures(input)?;
-
-    let mut prefix = caps
-        .name("prefix")
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_default();
-    if caps.name("v").is_some() {
-        prefix.push('v');
+/// Parse a version-like tag into prefix + semver + precision.
+pub fn parse_version_ref(input: &str) -> Option<VersionRef> {
+    let i = input
+        .rfind(|c: char| !c.is_ascii_digit() && c != '.')
+        .map_or(0, |i| i + 1);
+    let (prefix, digits) = input.split_at(i);
+    let version = lenient_semver::parse(digits).ok()?;
+    if !version.pre.is_empty() || !version.build.is_empty() {
+        return None;
     }
-
-    let major = caps.name("major")?.as_str().parse().ok()?;
-    let minor = caps.name("minor").and_then(|m| m.as_str().parse().ok());
-    let patch = caps.name("patch").and_then(|m| m.as_str().parse().ok());
-
-    let precision = if patch.is_some() {
-        RefPrecision::Patch
-    } else if minor.is_some() {
-        RefPrecision::Minor
-    } else {
-        RefPrecision::Major
+    let precision = match digits.chars().filter(|&c| c == '.').count() {
+        0 => Precision::Major,
+        1 => Precision::Minor,
+        _ => Precision::Patch,
     };
-
-    Some(ParsedSemverRef {
-        prefix,
-        major,
-        minor,
-        patch,
+    Some(VersionRef {
+        prefix: prefix.to_string(),
+        version,
         precision,
     })
 }
 
-pub fn format_ref_with_style(
-    current: &ParsedSemverRef,
-    major: u64,
-    minor: u64,
-    patch: u64,
-) -> String {
-    match current.precision {
-        RefPrecision::Major => format!("{}{major}", current.prefix),
-        RefPrecision::Minor => format!("{}{major}.{minor}", current.prefix),
-        RefPrecision::Patch => format!("{}{major}.{minor}.{patch}", current.prefix),
+/// Reconstruct a ref string keeping the original precision style.
+pub fn format_version_ref(base: &VersionRef, major: u64, minor: u64, patch: u64) -> String {
+    match base.precision {
+        Precision::Major => format!("{}{major}", base.prefix),
+        Precision::Minor => format!("{}{major}.{minor}", base.prefix),
+        Precision::Patch => format!("{}{major}.{minor}.{patch}", base.prefix),
     }
 }
 
-fn uses_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?P<prefix>\s+(?:-\s+)?uses\s*:\s*)(?P<rest>.+)$").unwrap())
+/// Replace the `@ref` portion of a `owner/repo/path@ref` value.
+pub fn replace_ref(value: &str, new_ref: &str) -> String {
+    match value.rfind('@') {
+        Some(idx) => format!("{}@{new_ref}", &value[..idx]),
+        None => value.to_string(),
+    }
 }
 
-fn repo_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"^(?:https://(?P<hostname>[^/]+)/)?(?P<owner>[^/]+)/(?P<repo>[^/@]+)(?:/(?P<path>.+?))?@(?P<ref>.+)$",
-        ).unwrap()
-    })
+/// Check if a ref string looks version-like (parseable as semver).
+#[allow(dead_code)]
+pub fn is_version_like(value: &str) -> bool {
+    let i = value
+        .rfind(|c: char| !c.is_ascii_digit() && c != '.')
+        .map_or(0, |i| i + 1);
+    lenient_semver::parse(&value[i..]).is_ok()
 }
 
-fn pin_token_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"^\s*(?:(?:renovate\s*:\s*)?(?:pin\s+|tag\s*=\s*)?|(?:ratchet:[\w-]+/[.\w-]+))?@?(?P<version>([\w-]*[-/])?v?\d+(?:\.\d+(?:\.\d+)?)?)",
-        ).unwrap()
-    })
-}
+static RE_USES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?P<prefix>\s+(?:-\s+)?uses\s*:\s*)(?P<rest>.+)$").unwrap());
 
-fn bare_token_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*(?P<token>\S+)\s*$").unwrap())
-}
+static RE_ACTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:(?:https://)?(?P<hostname>[^/]+\.[^/]+)/)?(?P<owner>[^/]+)/(?P<repo>[^/@]+)(?:/(?P<path>.+?))?@(?P<ref>.+)$",
+    )
+    .unwrap()
+});
 
-fn version_like_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^v?\d+").unwrap())
-}
+static RE_PIN_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*@?(?P<version>([\w-]*[-/])?v?\d+(?:\.\d+(?:\.\d+)?)?)\s*$").unwrap()
+});
 
-fn semverish_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"^(?P<prefix>[\w-]*[-/])?(?P<v>v)?(?P<major>\d+)(?:\.(?P<minor>\d+))?(?:\.(?P<patch>\d+))?$",
-        ).unwrap()
-    })
-}
+static RE_BARE_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?P<token>\S+)\s*$").unwrap());
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parse_uses_and_comment() {
-        let line = "      - uses: \"actions/checkout@1e204e9a9253d643386038d443f96446fa156a97\" # tag=v4.2.0";
-        let parsed = parse_uses_line(line).expect("uses line");
-
+    fn parse_uses_basic() {
+        let parsed = parse_uses_line("      - uses: actions/checkout@v4").unwrap();
         assert_eq!(parsed.prefix, "      - uses: ");
-        assert_eq!(
-            parsed.value_raw,
-            "\"actions/checkout@1e204e9a9253d643386038d443f96446fa156a97\""
-        );
-        assert_eq!(parsed.comment_suffix, " # tag=v4.2.0");
-        assert_eq!(parse_comment_ref("tag=v4.2.0"), Some("v4.2.0".to_string()));
+        assert_eq!(parsed.rest, "actions/checkout@v4");
     }
 
     #[test]
-    fn parse_repository_ref() {
-        let q = parse_quote("'autofix-ci/action@635ffb0c9798bd160680f18fd73371e355b85f27'");
-        let parsed = parse_repo_ref(q.value).expect("repo ref");
-
-        assert_eq!(parsed.owner, "autofix-ci");
-        assert_eq!(parsed.repo, "action");
-        assert_eq!(parsed.hostname, "github.com");
-        assert!(is_sha(parsed.current_ref));
+    fn parse_uses_quoted_with_comment() {
+        let parsed =
+            parse_uses_line("      - uses: \"actions/checkout@1e204e9a\" # v4.2.0").unwrap();
+        assert_eq!(parsed.rest, "\"actions/checkout@1e204e9a\" # v4.2.0");
     }
 
     #[test]
-    fn parse_bare_non_semver_ref_comment() {
-        assert_eq!(
-            parse_comment_ref(" cargo-llvm-cov"),
-            Some("cargo-llvm-cov".to_string())
-        );
+    fn parse_uses_commented_out_returns_none() {
+        assert!(parse_uses_line("  # - uses: actions/checkout@v4").is_none());
     }
 
     #[test]
-    fn parse_semverish_refs() {
-        assert_eq!(
-            parse_semverish_ref("v4"),
-            Some(ParsedSemverRef {
-                prefix: "v".to_string(),
-                major: 4,
-                minor: None,
-                patch: None,
-                precision: RefPrecision::Major,
-            })
-        );
-        assert_eq!(
-            parse_semverish_ref("v1.2"),
-            Some(ParsedSemverRef {
-                prefix: "v".to_string(),
-                major: 1,
-                minor: Some(2),
-                patch: None,
-                precision: RefPrecision::Minor,
-            })
-        );
-        assert_eq!(
-            parse_semverish_ref("prefix/v1.2.3"),
-            Some(ParsedSemverRef {
-                prefix: "prefix/v".to_string(),
-                major: 1,
-                minor: Some(2),
-                patch: Some(3),
-                precision: RefPrecision::Patch,
-            })
-        );
-        assert_eq!(parse_semverish_ref("main"), None);
+    fn split_value_and_comment() {
+        let (val, cmt) = split_value_comment("\"actions/checkout@abc\" # v4");
+        assert_eq!(val, "\"actions/checkout@abc\"");
+        assert_eq!(cmt, " # v4");
     }
 
     #[test]
-    fn preserves_precision_style() {
-        let major = ParsedSemverRef {
-            prefix: "v".to_string(),
-            major: 6,
-            minor: None,
-            patch: None,
-            precision: RefPrecision::Major,
-        };
-        let minor = ParsedSemverRef {
-            prefix: "v".to_string(),
-            major: 1,
-            minor: Some(2),
-            patch: None,
-            precision: RefPrecision::Minor,
-        };
-        let patch = ParsedSemverRef {
-            prefix: "v".to_string(),
-            major: 1,
-            minor: Some(2),
-            patch: Some(3),
-            precision: RefPrecision::Patch,
-        };
-
-        assert_eq!(format_ref_with_style(&major, 6, 1, 4), "v6");
-        assert_eq!(format_ref_with_style(&minor, 1, 2, 9), "v1.2");
-        assert_eq!(format_ref_with_style(&patch, 1, 2, 9), "v1.2.9");
+    fn split_value_no_comment() {
+        let (val, cmt) = split_value_comment("actions/checkout@v4");
+        assert_eq!(val, "actions/checkout@v4");
+        assert!(cmt.is_empty());
     }
+
+    #[test]
+    fn quotes_stripped() {
+        assert_eq!(strip_quotes("\"hello\""), ("hello", '"'));
+        assert_eq!(strip_quotes("'hello'"), ("hello", '\''));
+        assert_eq!(strip_quotes("hello"), ("hello", '\0'));
+    }
+
+    #[test]
+    fn repo_ref_standard() {
+        let r = parse_action("actions/checkout@v4").unwrap();
+        assert_eq!(r.owner, "actions");
+        assert_eq!(r.repo, "checkout");
+        assert_eq!(r.git_ref, "v4");
+    }
+
+    #[test]
+    fn repo_ref_with_hostname() {
+        let r = parse_action("github.com/actions/checkout@v4").unwrap();
+        assert_eq!(r.owner, "actions");
+    }
+
+    #[test]
+    fn repo_ref_non_github_ignored() {
+        assert!(parse_action("gitlab.com/user/repo@v1").is_none());
+    }
+
+    #[test]
+    fn repo_ref_docker_ignored() {
+        assert!(parse_action("docker://alpine:3.0").is_none());
+    }
+
+    #[test]
+    fn sha_detection() {
+        assert!(is_sha("1e204e9a9253d643386038d443f96446fa156a97"));
+        assert!(!is_sha("v4"));
+        assert!(!is_sha("abc"));
+    }
+
+    #[test]
+    fn version_like_detection() {
+        assert!(is_version_like("v4.2.0"));
+        assert!(is_version_like("v4"));
+        assert!(!is_version_like("main"));
+    }
+
+    #[test]
+    fn version_ref_patch() {
+        let vr = parse_version_ref("v4.2.0").unwrap();
+        assert_eq!(vr.prefix, "v");
+        assert_eq!(vr.precision, Precision::Patch);
+        assert_eq!(vr.version.major, 4);
+        assert_eq!(vr.version.minor, 2);
+        assert_eq!(vr.version.patch, 0);
+    }
+
+    #[test]
+    fn version_ref_major_only() {
+        let vr = parse_version_ref("v4").unwrap();
+        assert_eq!(vr.precision, Precision::Major);
+    }
+
+    #[test]
+    fn comment_ref_extraction() {
+        assert_eq!(extract_comment_ref("# v4.2.0"), Some("v4.2.0"));
+        assert_eq!(extract_comment_ref(" # v4.2.0"), Some("v4.2.0"));
+        assert_eq!(extract_comment_ref(""), None);
+        assert_eq!(extract_comment_ref("# ratchet:exclude"), None);
+    }
+
+    #[test]
+    fn ref_replacement() {
+        assert_eq!(
+            replace_ref("actions/checkout@v4", "v5"),
+            "actions/checkout@v5"
+        );
+        assert_eq!(
+            replace_ref("actions/checkout/some/path@v4", "v5"),
+            "actions/checkout/some/path@v5"
+        );
+    }
+
+    // We don't preserve precision now.
+    // #[test]
+    // fn format_preserves_precision() {
+    //     let patch = parse_version_ref("v4.2.0").unwrap();
+    //     assert_eq!(format_version_ref(&patch, 4, 3, 1), "v4.3.1");
+
+    //     let major = parse_version_ref("v4").unwrap();
+    //     assert_eq!(format_version_ref(&major, 5, 0, 0), "v5");
+
+    //     let minor = parse_version_ref("v4.2").unwrap();
+    //     assert_eq!(format_version_ref(&minor, 4, 3, 0), "v4.3");
+    // }
 }

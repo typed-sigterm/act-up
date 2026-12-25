@@ -11,8 +11,10 @@ license = "MIT"
 anyhow = "1.0"
 clap = { version = "4.5", features = ["cargo", "derive"] }
 ignore = "0.4"
+lenient_semver = "0.4"
 regex = "1.11"
 reqwest = { version = "0.13", features = ["blocking", "json"] }
+semver = "1.0.28"
 serde = { version = "1.0", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

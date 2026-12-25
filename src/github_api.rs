@@ -5,25 +5,24 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 use tracing::debug;
 
-use crate::parser::{RefPrecision, format_ref_with_style, parse_semverish_ref};
-
-#[derive(Debug, Deserialize)]
-struct CommitResponse {
-    sha: String,
+/// GitHub REST API client with per-repo tag and SHA caching.
+pub struct GitHubApi {
+    client: Client,
+    tags_cache: HashMap<String, Vec<String>>,
+    sha_cache: HashMap<String, String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TagItem {
     name: String,
 }
 
-pub struct GithubApi {
-    client: Client,
-    commit_cache: HashMap<(String, String, String), String>,
-    tags_cache: HashMap<(String, String), Vec<String>>,
+#[derive(Deserialize)]
+struct CommitResponse {
+    sha: String,
 }
 
-impl GithubApi {
+impl GitHubApi {
     pub fn new() -> Result<Self> {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
@@ -33,125 +32,87 @@ impl GithubApi {
                 env!("CARGO_PKG_VERSION")
             )),
         );
-
         if let Ok(token) = std::env::var("GITHUB_TOKEN") {
             headers.insert(
                 reqwest::header::AUTHORIZATION,
                 reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-                    .context("invalid GITHUB_TOKEN for Authorization header")?,
+                    .context("invalid GITHUB_TOKEN")?,
             );
         }
-
         let client = Client::builder()
             .default_headers(headers)
             .http1_only()
             .build()
-            .context("failed to build github http client")?;
+            .context("failed to build HTTP client")?;
 
         Ok(Self {
             client,
-            commit_cache: HashMap::new(),
             tags_cache: HashMap::new(),
+            sha_cache: HashMap::new(),
         })
     }
 
-    pub fn resolve_ref_sha(&mut self, owner: &str, repo: &str, ref_name: &str) -> Result<String> {
-        let key = (owner.to_string(), repo.to_string(), ref_name.to_string());
-        if let Some(found) = self.commit_cache.get(&key) {
-            return Ok(found.clone());
+    /// List tag names for a repo, cached per `owner/repo`.
+    pub fn list_tags(&mut self, owner: &str, repo: &str) -> Result<&Vec<String>> {
+        let key = format!("{owner}/{repo}");
+        if !self.tags_cache.contains_key(&key) {
+            let tags = self.fetch_tags(owner, repo)?;
+            self.tags_cache.insert(key.clone(), tags);
         }
+        Ok(&self.tags_cache[&key])
+    }
 
+    /// Resolve a ref (tag/branch) to its commit SHA, cached per `(owner/repo, ref)`.
+    pub fn resolve_sha(&mut self, owner: &str, repo: &str, ref_name: &str) -> Result<String> {
+        let key = format!("{owner}/{repo}@{ref_name}");
+        if let Some(sha) = self.sha_cache.get(&key) {
+            return Ok(sha.clone());
+        }
+        let sha = self.fetch_sha(owner, repo, ref_name)?;
+        self.sha_cache.insert(key, sha.clone());
+        Ok(sha)
+    }
+
+    fn fetch_tags(&self, owner: &str, repo: &str) -> Result<Vec<String>> {
+        const PAGE_SIZE: usize = 100;
+        let mut tags = Vec::new();
+        for page in 1.. {
+            let url = format!(
+                "https://api.github.com/repos/{owner}/{repo}/tags?per_page={PAGE_SIZE}&page={page}"
+            );
+            debug!(owner, repo, page, "fetching tags");
+            let resp = self
+                .client
+                .get(&url)
+                .send()
+                .with_context(|| format!("failed to list tags for {owner}/{repo}"))?
+                .error_for_status()
+                .with_context(|| format!("API error listing tags for {owner}/{repo}"))?;
+            let items: Vec<TagItem> = resp
+                .json()
+                .with_context(|| format!("failed to parse tag list for {owner}/{repo}"))?;
+            let last_page = items.len() < PAGE_SIZE;
+            tags.extend(items.into_iter().map(|t| t.name));
+            if last_page {
+                break;
+            }
+        }
+        Ok(tags)
+    }
+
+    fn fetch_sha(&self, owner: &str, repo: &str, ref_name: &str) -> Result<String> {
         let url = format!("https://api.github.com/repos/{owner}/{repo}/commits/{ref_name}");
-        debug!(owner, repo, ref_name, "resolving ref to commit sha");
-
-        let response = self
+        debug!(owner, repo, ref_name, "resolving SHA");
+        let resp = self
             .client
-            .get(url)
+            .get(&url)
             .send()
-            .with_context(|| format!("failed to resolve {owner}/{repo} ref {ref_name}"))?
+            .with_context(|| format!("failed to resolve {owner}/{repo}@{ref_name}"))?
             .error_for_status()
-            .with_context(|| {
-                format!("github API returned error for {owner}/{repo} ref {ref_name}")
-            })?;
-
-        let payload: CommitResponse = response.json().with_context(|| {
-            format!("failed parsing github response for {owner}/{repo} ref {ref_name}")
-        })?;
-
-        self.commit_cache.insert(key, payload.sha.clone());
-        Ok(payload.sha)
-    }
-
-    pub fn resolve_updated_ref(
-        &mut self,
-        owner: &str,
-        repo: &str,
-        current_ref: &str,
-    ) -> Result<Option<String>> {
-        let Some(current) = parse_semverish_ref(current_ref) else {
-            return Ok(None);
-        };
-
-        let tags = self.list_repo_tags(owner, repo)?;
-        let mut best: Option<(u64, u64, u64)> = None;
-
-        for tag in tags {
-            let Some(parsed_tag) = parse_semverish_ref(&tag) else {
-                continue;
-            };
-            if parsed_tag.prefix != current.prefix {
-                continue;
-            }
-
-            let in_scope = if current.precision == RefPrecision::Major {
-                parsed_tag.major == current.major
-            } else {
-                parsed_tag.major == current.major && parsed_tag.minor == current.minor
-            };
-
-            if in_scope {
-                let score = (
-                    parsed_tag.major,
-                    parsed_tag.minor.unwrap_or(0),
-                    parsed_tag.patch.unwrap_or(0),
-                );
-                best = Some(best.map_or(score, |b| b.max(score)));
-            }
-        }
-
-        let Some(best_score) = best else {
-            return Ok(None);
-        };
-
-        let candidate = format_ref_with_style(&current, best_score.0, best_score.1, best_score.2);
-        Ok((candidate != current_ref).then_some(candidate))
-    }
-
-    fn list_repo_tags(&mut self, owner: &str, repo: &str) -> Result<Vec<String>> {
-        let key = (owner.to_string(), repo.to_string());
-        if let Some(tags) = self.tags_cache.get(&key) {
-            return Ok(tags.clone());
-        }
-
-        let url = format!("https://api.github.com/repos/{owner}/{repo}/tags?per_page=100");
-        debug!(owner, repo, "listing repository tags");
-
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .with_context(|| format!("failed listing tags for {owner}/{repo}"))?
-            .error_for_status()
-            .with_context(|| {
-                format!("github API returned error while listing tags for {owner}/{repo}")
-            })?;
-
-        let tags: Vec<TagItem> = response
+            .with_context(|| format!("API error for {owner}/{repo}@{ref_name}"))?;
+        let payload: CommitResponse = resp
             .json()
-            .with_context(|| format!("failed parsing tag list for {owner}/{repo}"))?;
-        let tag_names: Vec<String> = tags.into_iter().map(|t| t.name).collect();
-
-        self.tags_cache.insert(key, tag_names.clone());
-        Ok(tag_names)
+            .with_context(|| format!("failed parsing commit for {owner}/{repo}@{ref_name}"))?;
+        Ok(payload.sha)
     }
 }

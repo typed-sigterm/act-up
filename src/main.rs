@@ -2,18 +2,20 @@ mod app;
 mod github_api;
 mod parser;
 
-fn main() {
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+use tracing_subscriber::EnvFilter;
 
+fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
         .without_time()
         .with_target(false)
-        .try_init()
-        .ok();
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .compact()
+        .init();
+
     if let Err(err) = app::run() {
-        tracing::error!(?err);
+        eprintln!("error: {err:#}");
         std::process::exit(1);
     }
 }
