@@ -2,6 +2,7 @@ mod app;
 mod github_api;
 mod parser;
 
+use tracing::error;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
@@ -15,7 +16,7 @@ fn main() {
         .init();
 
     if let Err(err) = app::run() {
-        eprintln!("error: {err:#}");
+        error!("{err:#}");
         std::process::exit(1);
     }
 }

@@ -34,6 +34,8 @@ Notes:
 
 `act-up --latest` uses the exact tag (for example, `v4` → `v5.2.1`) and skips pre-releases. SHA-pinned actions with version comments stay pinned and get an updated comment. Use `act-up --latest --dry-run` to preview the changes.
 
+If `.github/workflows/actions.lock` exists, `act-up` processes workflows as usual and prints a reminder at the end. After changing workflow dependencies, follow [GitHub's guide to update the lockfile](https://docs.github.com/en/actions/how-tos/secure-your-work/lock-workflow-dependencies).
+
 ## Credits
 
 - [Renovate](https://github.com/renovatebot/renovate) for the inspiration and some code snippets
